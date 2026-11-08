@@ -10,20 +10,21 @@ import "strings"
 
 // matchProvince 从 netname+descr 挖省份；ispHint 运营商线索（可空）
 func matchProvince(netname string, descr []string) (province, ispHint string) {
-	// CHINANET-JS / CHINANET-JS-CITY 体系
+	// CHINANET-JS / CHINANET-JS-CITY 体系。isp 字段统一纯英，这里直接给英文标准名，
+	// 与 CanonicalISP 的归一口径一致，floor.jsonl 里也不会混入中文。
 	if strings.HasPrefix(netname, "CHINANET-") {
 		seg := strings.SplitN(strings.TrimPrefix(netname, "CHINANET-"), "-", 2)[0]
 		if p, ok := ProvinceByAbbr[seg]; ok {
-			return p, "电信"
+			return p, "China Telecom"
 		}
 	}
-	if strings.HasPrefix(netname, "CHINANET") && len(netname) > 8 {
+	if strings.HasPrefix(netname, "CHINANET") && len(netname) >= 10 {
 		if p, ok := ProvinceByAbbr[netname[8:10]]; ok {
-			return p, "电信"
+			return p, "China Telecom"
 		}
 	}
 	// 联通/移动的缩写体系（UNICOM-JS / CMNET-JS）
-	for prefix, isp := range map[string]string{"UNICOM-": "联通", "CMNET-": "移动", "CU-": "联通"} {
+	for prefix, isp := range map[string]string{"UNICOM-": "China Unicom", "CMNET-": "China Mobile", "CU-": "China Unicom"} {
 		if strings.HasPrefix(netname, prefix) {
 			seg := strings.SplitN(strings.TrimPrefix(netname, prefix), "-", 2)[0]
 			if p, ok := ProvinceByAbbr[seg]; ok {
@@ -53,25 +54,13 @@ func matchProvince(netname string, descr []string) (province, ispHint string) {
 	return "", ispHintFrom(hay)
 }
 
-// ispHintFrom 从文本里辨认运营商专项
+// ispHintFrom 从 netname+descr 文本里归一运营商。
+//
+// 统一走 CanonicalISP：四个可信源对同一家运营商的叫法都不同，不归一就没法
+// 一起投票。老实现手写的 switch 只认教育网 / 鹏博士 / 华数 / 广电 / 四大云，
+// 三大运营商全靠 matchProvince 开头的 netname 前缀，实测 14 条 APNIC 常见
+// 写法只命中 5 条（CHINANET 骨干、CHINATELECOM-GD、纯 descr "China Telecom"
+// 全丢）；而且裸 "EDU" 子串会把含 "Education" 的电信段误判成教育网。
 func ispHintFrom(hay string) string {
-	switch {
-	case strings.Contains(hay, "教育网"), strings.Contains(strings.ToUpper(hay), "CERNET"), strings.Contains(strings.ToUpper(hay), "EDU"):
-		return "教育网"
-	case strings.Contains(hay, "鹏博士"), strings.Contains(strings.ToUpper(hay), "DRPENG"), strings.Contains(hay, "长城宽带"):
-		return "鹏博士"
-	case strings.Contains(hay, "华数"), strings.Contains(strings.ToUpper(hay), "WASU"):
-		return "华数"
-	case strings.Contains(hay, "广电"), strings.Contains(strings.ToUpper(hay), "CBS"):
-		return "广电"
-	case strings.Contains(hay, "阿里"), strings.Contains(strings.ToUpper(hay), "ALIYUN"), strings.Contains(strings.ToUpper(hay), "ALISOFT"):
-		return "阿里云"
-	case strings.Contains(hay, "腾讯"), strings.Contains(strings.ToUpper(hay), "TENCENT"):
-		return "腾讯云"
-	case strings.Contains(hay, "华为"), strings.Contains(strings.ToUpper(hay), "HUAWEI"):
-		return "华为云"
-	case strings.Contains(hay, "百度"), strings.Contains(strings.ToUpper(hay), "BAIDU"):
-		return "百度云"
-	}
-	return ""
+	return CanonicalISP(hay)
 }

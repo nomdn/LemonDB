@@ -23,7 +23,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: dbs
-        key: dbs-${{ steps.month.outputs.key }}-v1
+        key: dbs-${{ steps.month.outputs.key }}-v3
         restore-keys: dbs-
 
     # 命中月度缓存 → 直接复用；否则 FORCE=1 全量重下（restore-keys 会把上个月的

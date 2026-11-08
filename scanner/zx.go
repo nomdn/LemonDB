@@ -172,8 +172,11 @@ func (s *scanner) zx(ip string) answer {
 		}
 		a.City = city
 	}
-	if len(parts) >= 4 && parts[3] != "" {
-		a.County = parts[3]
+	if len(parts) >= 4 {
+		// 第四段偶尔是市名本身（直辖市、地级市回落的记录），当县写就是「市落县」。
+		if ct := strings.TrimSpace(parts[3]); ct != "" && ct != a.City && !s.isCityLevel(ct) {
+			a.County = ct
+		}
 	}
 	if isp := norm.NormISP(fields[1]); isp != "" {
 		a.ISP = isp

@@ -16,6 +16,7 @@ import (
 	"github.com/maxmind/mmdbwriter/mmdbtype"
 	maxminddb "github.com/oschwald/maxminddb-golang/v2"
 
+	"lemondb/divtable"
 	"lemondb/norm"
 )
 
@@ -58,30 +59,57 @@ func geocnAt(db *maxminddb.Reader, divName map[uint32]string, ip netip.Addr) (pr
 		return
 	}
 	code = rec.DivisionCode
-	prov = norm.NormProvince(divName[code/10000*10000])
-	city = divName[code/100*100]
-	county = divName[code]
-	// 省级缺名说明这条 GeoCN 记录不可用
+	prov, city, county = geoDivAt(divName, code)
 	if prov == "" {
 		return "", "", "", 0
-	}
-	// 直辖市的「市」会被回落成省名，那不是市；同理县名回落到省名也要清掉
-	if city != "" && norm.NormProvince(city) == prov {
-		city = ""
-	}
-	if county != "" && norm.NormProvince(county) == prov {
-		county = ""
-	}
-	// 县名等于市名等于没给县
-	if county != "" && county == city {
-		county = ""
 	}
 	return
 }
 
+// geoDivAt 按 GB/T 2260 码拆「省/市/县」，专治两类「市落县」：
+//
+//  ① 市级码没有区县。早先是先按「省名回落」把 city 清空、再比 county == city，
+//     city 一空这条就漏了 ——「北京市/北京市」「重庆城区」于是留成了区县，
+//     adcode 也跟着落市级码。判据必须是层级，不是名字相等。
+//  ② 直辖市没有地级层，市名统一取「省名+市」。重庆更怪：区划表把市辖区拆成
+//     「重庆城区 500100 / 重庆郊县 500200」，不覆盖就会把伪市名写进库。
+//
+// 县级取父级走表里的 pid：省直辖县级市（万宁 469006）的父是省，按码推会推到
+// 不存在的 469000，取到空市名还算走运，取到省名就成脏值了。
+func geoDivAt(divName map[uint32]string, code uint32) (prov, city, county string) {
+	if code == 0 {
+		return "", "", ""
+	}
+	prov = norm.NormProvince(divName[code/10000*10000])
+	if prov == "" {
+		return "", "", ""
+	}
+	switch divLevel(code) {
+	case divtable.Province:
+		return prov, "", "" // 省级码：别把「湖南省」当成市
+	case divtable.City:
+		city = divName[code] // 市级码：只有市，没有区县
+		if mc := cityOfMunicipality(prov); mc != "" {
+			city = mc
+		}
+		return prov, city, ""
+	}
+	if pc := divParentCity(code); pc != 0 {
+		city = divName[pc]
+	}
+	county = divName[code]
+	if mc := cityOfMunicipality(prov); mc != "" {
+		city = mc
+	}
+	if county != "" && county == city {
+		county = ""
+	}
+	return prov, city, county
+}
+
 // splitByCounty 对宽于 /24 且有县的段，按 /24 逐格查 GeoCN 重算区县，
 // 连续同结果的并成一个区间。返回 false 表示这个段不需要拆。
-func splitByCounty(d segRec, isp, typ string, geo *maxminddb.Reader, divName map[uint32]string) ([]piece, bool) {
+func splitByCounty(d segRec, isp string, geo *maxminddb.Reader, divName map[uint32]string) ([]piece, bool) {
 	if geo == nil || d.Primary.County == "" {
 		return nil, false
 	}
@@ -131,12 +159,14 @@ func splitByCounty(d segRec, isp, typ string, geo *maxminddb.Reader, divName map
 			if pv != d.Primary.Province || !sameCityName(ct, d.Primary.City) {
 				cy, code = "", 0
 			}
+			// 没县就不能留县级码：让 buildSegRec 按市级重算，
+			// 否则会出现「县名 + 市码」，world 查坐标会落到市驻地
 			if cy == "" {
-				code = 0 // 让 buildSegRec 按市级重算，别留一个县级码却没有县名
+				code = 0
 			}
 		}
 		key := pv + "|" + ct + "|" + cy
-		rec := buildSegRec(pv, ct, cy, code, isp, typ)
+		rec := buildSegRec(pv, ct, cy, code, isp)
 		if curRec != nil && key == curKey {
 			continue // 与上一格同结果，并进当前区间
 		}
@@ -147,8 +177,10 @@ func splitByCounty(d segRec, isp, typ string, geo *maxminddb.Reader, divName map
 	return out, true
 }
 
-// buildSegRec 拼一条扫描段记录（与 main 里内联构建的那份保持一致）
-func buildSegRec(prov, city, county string, code uint32, isp, typ string) mmdbtype.Map {
+// buildSegRec 拼一条扫描段记录（与 main 里内联构建的那份保持一致）。
+// division_code 写进 CN-LOCATION 中间库供 world 查坐标，终库由 world 剥掉；
+// type 已取消。
+func buildSegRec(prov, city, county string, code uint32, isp string) mmdbtype.Map {
 	sub, _ := provFields(prov)
 	rec := mmdbtype.Map{
 		"country": mmdbtype.Map{
@@ -156,7 +188,6 @@ func buildSegRec(prov, city, county string, code uint32, isp, typ string) mmdbty
 			"names":    mmdbtype.Map{"zh-CN": mmdbtype.String("中国"), "en": mmdbtype.String("China")},
 		},
 		"isp":          mmdbtype.String(isp),
-		"type":         mmdbtype.String(typ),
 		"subdivisions": mmdbtype.Slice{sub},
 	}
 	if city != "" {
