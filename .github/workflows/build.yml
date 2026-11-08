@@ -24,7 +24,9 @@ jobs:
   # ── 1. WHOIS 底线 ────────────────────────────────────────────────
   floor:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 每月 1 号缓存键翻新必然冷启动：~300MB 依赖库 + APNIC dump + 5 次 gunzip，
+    # 30 分钟对首月那次偏紧
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -94,19 +96,46 @@ jobs:
           name: cover
           path: dbs
 
-      # runner 只有 4 核，12 进程只会把 360 打到限流，这里压到 6 进程
+      # runner 只有 4 核，12 进程只会把 360 打到限流，第一轮压到 3+3；
+      # v6 退场后 v4 收尾用 6 片（此时 v6 的槽位已空出来）。
+      # TOTAL_BUDGET_MIN 是整段扫描的时间预算，给 job 的 350 分钟留出编译/下载/上传余量，
+      # 否则 240(第一轮) + 240(收尾) 会先把 job 顶穿。
       - name: 扫描
         env:
           V6_SHARDS: 3
           V4_SHARDS: 3
+          V4B_SHARDS: 6
           MAX_MIN: 240
+          TOTAL_BUDGET_MIN: 320
         run: |
           ( cd scanner && go build -o scan16 . )
-          ( cd scanner && ./run_v4_final.sh ) &
+          # 用 bash 显式调用：Windows 上提交的脚本拿不到执行位，./xxx.sh 会 Permission denied(126)
+          ( cd scanner && bash run_v4_final.sh ) &
           guard=$!
-          ( cd scanner && ./run_all.sh )
-          wait "$guard" 2>/dev/null || true
-          wc -l scanner/seg-v*.jsonl | tail -1
+          ( cd scanner && bash run_all.sh )
+          # 收尾守护的退出码要透出来（清单为空会 exit 1），不能用 || true 吞掉
+          guard_rc=0
+          wait "$guard" || guard_rc=$?
+          if [ "$guard_rc" -ne 0 ]; then
+            echo "::error::v4 收尾守护退出码 $guard_rc"
+            exit "$guard_rc"
+          fi
+          if ls scanner/seg-v*.jsonl >/dev/null 2>&1; then
+            wc -l scanner/seg-v*.jsonl | tail -1
+          else
+            echo "::error::没有任何扫描段产出"
+            exit 1
+          fi
+
+      # 分片日志只在 runner 上，失败时 job 日志里看不到每个分片的进度，归档一份
+      - name: 归档分片日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-logs
+          path: scanner/log-*.txt
+          retention-days: 3
+          if-no-files-found: ignore
 
       - uses: actions/upload-artifact@v4
         with:
@@ -164,27 +193,61 @@ jobs:
         if: steps.segs.outputs.found == 'true'
         run: |
           for i in 1 2 3; do
+            # 上一次 clone 中断会留下半个目录，不清理的话后两次必然「already exists」直接失败
+            rm -rf divcoords
             git clone --depth 1 https://github.com/nomdn/division-coords divcoords && break
             echo "clone 失败，第 $i 次重试"; sleep 5
           done
           test -f divcoords/division-coords.json
 
-      # 上一版全球库当蒸馏源：TEO 退出后新扫描产不出 v6 县，从上一版回收。
-      # 首次构建没有 latest release 时下载失败不阻塞（跳过蒸馏而已）。
+      # 蒸馏源：优先显式 latest tag，其次 GitHub 标记的最新 release，
+      # 最后按时间倒序把最近的 tag 都试一遍（只认带 LEMON-LOCATION.mmdb 的）。
+      # latest 是「最近一次全量」的别名，被人删掉/没建成时不该让蒸馏静默失效——
+      # 那等于 v6 区县每代净流失一次，而且下一版还会把流失结果当新基线。
       - name: 上一版库（蒸馏源）
-        continue-on-error: true
+        id: prevsrc
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release download latest -p LEMON-LOCATION.mmdb -O LEMON-LOCATION.prev.mmdb --clobber
+        run: |
+          set -uo pipefail
+          rm -f LEMON-LOCATION.prev.mmdb
+          # 注意：gh release download latest 里的 latest 是 tag 名，不是 GitHub 的「最新 release」
+          CANDS=$(
+            {
+              echo latest
+              gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name 2>/dev/null || true
+              gh release list --limit 20 --json tagName --jq '.[].tagName' 2>/dev/null || true
+            } | awk 'NF && !seen[$0]++'
+          )
+          SRC=""
+          for t in $CANDS; do
+            if gh release download "$t" -p LEMON-LOCATION.mmdb -O LEMON-LOCATION.prev.mmdb --clobber 2>/dev/null; then
+              SRC="$t"
+              break
+            fi
+          done
+          if [ -n "$SRC" ]; then
+            echo "prev=$SRC" >> "$GITHUB_OUTPUT"
+            echo "蒸馏源: $SRC（$(du -h LEMON-LOCATION.prev.mmdb | cut -f1)）"
+          else
+            echo "prev=" >> "$GITHUB_OUTPUT"
+            echo "::warning::拿不到任何一版全球库，本轮跳过 v6 区县蒸馏（下一版会少一批县）"
+          fi
 
       # 无扫描段（skip_scan）时也跑 merge：底线 + 蒸馏出一份可用的 CN 库
       - name: merge
         run: |
           ( cd merge && go build -o merge . )
           PREV=""
-          [ -f LEMON-LOCATION.prev.mmdb ] && PREV="-prev LEMON-LOCATION.prev.mmdb"
+          if [ -f LEMON-LOCATION.prev.mmdb ]; then
+            PREV="-prev LEMON-LOCATION.prev.mmdb"
+            echo "蒸馏源: ${{ steps.prevsrc.outputs.prev }}"
+          else
+            echo "::warning::本轮没有蒸馏源，v6 区县只能靠新扫描产出"
+          fi
           ./merge/merge -floor floor.jsonl -segs "scanner/seg-v*.jsonl" \
-            -division dbs/full.txt -zx dbs/ipv6wry.db -geocn dbs/GeoCN.mmdb \
+            -division dbs/ok_data_level3.csv -zx dbs/ipv6wry.db -geocn dbs/GeoCN.mmdb \
+            -asn-ip2loc dbs/IP2LOCATION-LITE-ASN.IPV6.BIN -asn-geolite dbs/GeoLite2-ASN.mmdb \
             $PREV -out CN-LOCATION.mmdb
 
       - name: world
@@ -204,7 +267,19 @@ jobs:
             -dbip dbs/dbip-asn-lite.mmdb -out LEMON-ASN.mmdb
 
       - name: 覆盖率统计
-        run: go run ./stats -mmdb CN-LOCATION.mmdb | tee stats.txt
+        run: |
+          # 发布的是全球版，notes 里也该给全球库的数字；CN 层单独列一段做质量参考，
+          # 两个口径混在一起会让人以为全球库就这么点前缀。
+          {
+            if [ -f LEMON-LOCATION.mmdb ]; then
+              echo "== 发布文件 LEMON-LOCATION.mmdb =="
+              # 统计失败不拦发布：全球库结构变了也不该把整轮构建卡死
+              go run ./stats -mmdb LEMON-LOCATION.mmdb || echo "（全球库统计失败，仅保留 CN 层数字）"
+              echo
+            fi
+            echo "== CN 层 CN-LOCATION.mmdb =="
+            go run ./stats -mmdb CN-LOCATION.mmdb
+          } | tee stats.txt
 
       # 回查要打 360/bilibili，海外 runner 上不稳定，失败不阻塞发布
       - name: 独立回查（best effort）
@@ -231,10 +306,24 @@ jobs:
           NOTES=$(printf 'LemonDB 月度构建 %s（%s）\n\n```\n%s\n```\n' "$TAG" "$MODE" "$(cat stats.txt)")
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" $FILES --clobber
+            # 同月重跑：资产换了，notes 里的 MODE 和 stats 也得跟着换，
+            # 否则标签上写的是上一轮的数字，跟实际文件对不上。
+            gh release edit "$TAG" --notes "$NOTES"
           else
             gh release create "$TAG" $FILES --title "LemonDB $TAG" --notes "$NOTES"
           fi
 
-          # latest 常驻指向，方便下游用固定 URL 拉
-          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
-          gh release create latest $FILES --title "latest" --notes "指向最近一次成功构建（$TAG，$MODE）" --latest
+          # latest 常驻指向 = 最近一次「全量」构建。仅底线跑不能顶掉它，
+          # 否则全球库会从 latest 里消失，下游固定 URL 直接 404。
+          if [ "$MODE" = "全量" ]; then
+            gh release delete latest --yes --cleanup-tag 2>/dev/null || true
+            gh release create latest $FILES --title "latest" --notes "指向最近一次成功构建（$TAG，$MODE）" --latest
+          elif gh release view latest >/dev/null 2>&1; then
+            echo "::warning::本轮仅 WHOIS 底线，latest 保持不动"
+          else
+            # latest 缺失（首建或历史被删）时用本月 tag 已有的全球库补齐，别让下游长期 404
+            echo "::warning::latest 缺失，用 $TAG 的全球库补建"
+            gh release download "$TAG" -p LEMON-LOCATION.mmdb --clobber || true
+            [ -f LEMON-LOCATION.mmdb ] && FILES="$FILES LEMON-LOCATION.mmdb"
+            gh release create latest $FILES --title "latest" --notes "指向最近一次成功构建（$TAG，$MODE）" --latest
+          fi

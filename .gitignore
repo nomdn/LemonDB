@@ -25,6 +25,8 @@ divcoords/
 *.zst
 # 本轮扫描的临时运维脚本与分片状态（入库只留 run_all / run_v4_final）
 scanner/st*.json
+scanner/.scan-start
+scanner/.v6-done
 scanner/monitor*.sh
 scanner/monitor*.log
 scanner/restart_v4*.sh
@@ -33,3 +35,12 @@ scanner/probe_v6*.py
 topup_v6.py
 scanner/scan16
 scanner/r4list.txt
+
+# 重建运维日志与断点/守候状态（一次性产物，不入库）
+rebuild.log
+rebuild-resume.log
+scanner/.*-done
+scanner/.resume.*
+scanner/.monitor-restarts
+scanner/.rebuild-deadline
+scanner/monitor.status

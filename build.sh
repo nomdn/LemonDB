@@ -62,9 +62,14 @@ merge_run() {
   if [ -n "${PREV:-}" ] && [ -f "$PREV" ]; then
     PREV_ARG="-prev $PREV"
     echo "蒸馏源: $PREV"
+  elif [ -n "${PREV:-}" ]; then
+    echo "!! PREV=$PREV 不存在，跳过 v6 区县蒸馏（这一代 v6 县会掉）"
+  else
+    echo "（未设 PREV，跳过 v6 区县蒸馏：PREV=LEMON-LOCATION.mmdb ./build.sh merge 可启用）"
   fi
   ./merge/merge$EXE -floor floor.jsonl -segs "scanner/seg-v*.jsonl" \
-    -division dbs/full.txt -zx dbs/ipv6wry.db -geocn dbs/GeoCN.mmdb \
+    -division dbs/ok_data_level3.csv -zx dbs/ipv6wry.db -geocn dbs/GeoCN.mmdb \
+    -asn-ip2loc dbs/IP2LOCATION-LITE-ASN.IPV6.BIN -asn-geolite dbs/GeoLite2-ASN.mmdb \
     $PREV_ARG -out CN-LOCATION.mmdb
 }
 
@@ -91,6 +96,12 @@ check_run() {
   ./check/check$EXE -mmdb CN-LOCATION.mmdb -cover dbs/china6.txt -n 600
   echo "== check: 独立回查（360/bilibili）=="
   ./check/check$EXE -mmdb CN-LOCATION.mmdb -segs "scanner/seg-*.jsonl" -n 200 -w 8
+  echo "== check: ISP 交叉校验（注册原文 / ASN 路由 / 归一器负例）=="
+  if [ -f LEMON-LOCATION.mmdb ] && [ -f LEMON-ASN.mmdb ]; then
+    ./check/check$EXE -mmdb LEMON-LOCATION.mmdb -asn LEMON-ASN.mmdb -floor floor.jsonl -isp-audit
+  else
+    echo "（终库不存在，跳过 ISP 审计；先跑 world / asn）"
+  fi
 }
 
 case "${1:-all}" in
