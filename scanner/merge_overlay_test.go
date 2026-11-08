@@ -23,7 +23,6 @@ type locRec struct {
 		ISOCode string `maxminddb:"iso_code"`
 	} `maxminddb:"country"`
 	ISP          string `maxminddb:"isp"`
-	Type         string `maxminddb:"type"`
 	Subdivisions []struct {
 		ISOCode string            `maxminddb:"iso_code"`
 		Names   map[string]string `maxminddb:"names"`
@@ -63,8 +62,13 @@ func TestMergeOverlay(t *testing.T) {
 		t.Skip("段表为空")
 	}
 
+	// 快照库是 merge 的临时产物，没跑过 merge 时不存在，不该让测试直接红
+	st, err := os.Stat("../CN-LOCATION.test.mmdb")
+	if os.IsNotExist(err) {
+		t.Skip("没有 merge 快照库 CN-LOCATION.test.mmdb，先跑 merge")
+	}
 	// 段表还在增长时，快照库必然对不上——用修改时间判断，过旧就跳过
-	if st, err := os.Stat("../CN-LOCATION.test.mmdb"); err == nil {
+	if err == nil {
 		if sf, err2 := os.Stat(files[0]); err2 == nil && sf.ModTime().After(st.ModTime()) {
 			t.Skip("mmdb 比段表旧，先跑 merge")
 		}
@@ -111,7 +115,7 @@ func TestMergeOverlay(t *testing.T) {
 			provOK++
 		} else if miss < 6 {
 			miss++
-			t.Logf("不一致: %s→%s 段省=%s mmdb省=%s type=%s isp=%s", r.Start, r.End, r.Primary.Province, got, rec.Type, rec.ISP)
+			t.Logf("不一致: %s→%s 段省=%s mmdb省=%s isp=%s", r.Start, r.End, r.Primary.Province, got, rec.ISP)
 		}
 		if r.Primary.City != "" {
 			cityWant++
@@ -123,7 +127,7 @@ func TestMergeOverlay(t *testing.T) {
 			codeOK++
 		}
 	}
-	t.Logf("抽查 %d 段（跳过无记录 %d）| 省一致 %d/%d (%.1f%%) | 市命中 %d/%d | division_code 覆盖 %d",
+	t.Logf("抽查 %d 段（跳过无记录 %d）| 省一致 %d/%d (%.1f%%) | 市命中 %d/%d | division_code 覆盖 %d（中间库 CN-LOCATION 带码，终库不带）",
 		checked+miss, miss, provOK, checked, 100*float64(provOK)/float64(checked), cityOK, cityWant, codeOK)
 	if checked > 0 && provOK != checked {
 		t.Errorf("有 %d 段省没对上", checked-provOK)

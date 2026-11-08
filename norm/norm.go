@@ -39,8 +39,13 @@ func NormProvince(s string) string {
 }
 
 var ispAlias = []struct{ needle, norm string }{
+	// 铁通（AS9394）2008 年并入中国移动，TEO 现在仍会返「中国铁通」。
+	// 不收进别名表时 parseTEORegion 会把它丢进 Extra，这张 TEO 的 ISP 票就没了。
+	{"铁通", "移动"}, {"CHINATIETONG", "移动"}, {"TIETONG", "移动"},
 	{"移动", "移动"}, {"CMCC", "移动"}, {"China Mobile", "移动"},
-	{"电信", "电信"}, {"China Telecom", "电信"}, {"CHINANET", "电信"}, {"Telecom", "电信"},
+	// 不放裸 "Telecom"：Korea Telecom / British Telecom 都会命中。
+	// 国内源给的是中文或 China 前缀全称，不需要这条。
+	{"电信", "电信"}, {"China Telecom", "电信"}, {"CHINANET", "电信"},
 	{"联通", "联通"}, {"China Unicom", "联通"}, {"UNICOM", "联通"},
 	{"教育网", "教育网"}, {"CERNET", "教育网"},
 	{"鹏博士", "鹏博士"}, {"长城宽带", "鹏博士"}, {"DRPENG", "鹏博士"},
@@ -64,26 +69,22 @@ func squash(s string) string {
 	return b.String()
 }
 
-// NormISP 运营商归一：别名表顺序匹配（压扁后比较，忽略点号/空格/大小写）
+// NormISP 运营商归一：别名表顺序匹配（TEO / 360 / ZX / ip2region 的 ISP 字段）。
+//
+// 与 CanonicalISP 共用同一套词首锚定，别再用「压扁后裸 Contains」：
+//   "Jinhua Weian"   → JINHUAWEIAN 含 HUAWEI  → 曾被判成「华为云」
+//   "Obaid Ullah"    → ...BAIDU...             → 曾被判成「百度云」
+//   "Naradhiwas Uni" → ...WASU...              → 曾被判成「华数」
+// 这类误判发生在扫描阶段、会直接固化进段表，后面 merge 再怎么归一都救不回来，
+// 只能重扫。认不出就留空，让 parseTEORegion 把原文放进 Extra，绝不瞎猜。
 func NormISP(s string) string {
 	if s == "" {
 		return ""
 	}
-	if n := NormISP2(squash(s)); n != "" {
-		return n
-	}
-	// 中文 needle 对原文直接包含匹配（squash 会保留中文）
+	sq, starts := squashWithStarts(s)
 	for _, a := range ispAlias {
-		if strings.Contains(s, a.needle) {
-			return a.norm
-		}
-	}
-	return ""
-}
-
-func NormISP2(sq string) string {
-	for _, a := range ispAlias {
-		if strings.Contains(sq, squash(a.needle)) && squash(a.needle) != "" {
+		n := squash(a.needle)
+		if n != "" && needleHits(n, sq, starts) {
 			return a.norm
 		}
 	}
@@ -92,7 +93,28 @@ func NormISP2(sq string) string {
 
 var municipality = map[string]bool{"北京": true, "天津": true, "上海": true, "重庆": true}
 
+// foldDupPlace 折叠自我重复的地名。
+// 360 对「省直辖县级行政区」返回的是「省+县+县」拼两遍（实测
+// "海南省定安县定安县"、"湖北省神农架林区神农架林区"），对折相等就取一半。
+func foldDupPlace(s string) string {
+	r := []rune(s)
+	if n := len(r); n >= 4 && n%2 == 0 && string(r[:n/2]) == string(r[n/2:]) {
+		return string(r[:n/2])
+	}
+	return s
+}
+
 // Parse360Region 解析 360 /IPQuery/ipquery 的 data："江苏省宿迁市泗洪县	移动"
+//
+// 360 的写法很不规整，踩过的三类：
+//
+//	「新疆和田地区和田县」  省没「省」字、第三级是「地区」⇒ 整串曾落进县字段
+//	「海南省定安县定安县」  省直辖县自我重复（foldDupPlace 折叠）
+//	「湖北省神农架林区神农架林区」
+//
+// 所以顺序必须是：先切省（全称前缀 / 「省」字 / 简称前缀）→ 再按「市/地区/州/盟」
+// 切市 → 剩下的才是县。**市名绝不能落到县字段**：下游靠「县是否为空」判断精度，
+// 县里塞个市名会让 adcode 落成市级码，还会挡住真县回填。
 func Parse360Region(data string) (province, city, county, isp string) {
 	seg := strings.SplitN(data, "	", 2)
 	region := strings.TrimSpace(seg[0])
@@ -122,25 +144,56 @@ func Parse360Region(data string) (province, city, county, isp string) {
 			break
 		}
 	}
-	// 市
-	if province != "" && strings.Contains(rest, "市") {
-		if i := strings.Index(rest, "市"); i >= 0 {
-			city, rest = rest[:i+3], rest[i+3:]
+	// 省级后缀缺失：「新疆和田地区和田县」没有「省」也没有自治区全称，
+	// 按简称取最长前缀切掉，否则省名会一直留到县字段里
+	if province == "" {
+		if p, n := longestProvincePrefix(rest); n > 0 {
+			province, rest = p, rest[n:]
 		}
 	}
-	// 县/区/旗
-	if strings.HasSuffix(rest, "县") || strings.HasSuffix(rest, "区") || strings.HasSuffix(rest, "旗") {
-		county = rest
-	} else if rest != "" && city == "" {
-		// 只有形如「XX市/盟/州/地区」才承认是市；360 会返回 "*" 这种占位符，
-		// 直接当市写进库就成了 "江苏 *"。
-		if strings.HasSuffix(rest, "市") || strings.HasSuffix(rest, "盟") ||
-			strings.HasSuffix(rest, "州") || strings.HasSuffix(rest, "地区") {
-			city = rest
+	// 市 / 地区 / 州 / 盟：取最先出现的那个（「和田地区和田县」先切地区）。
+	// 位置 0 的不算——那是「市中区」「市辖区」这类区县名。
+	if province != "" && rest != "" && city == "" {
+		if i, n := firstDivSuffix(rest); i > 0 {
+			city, rest = rest[:i+n], rest[i+n:]
+		}
+	}
+	// 直辖市名重复一遍（「上海市上海市浦东新区」）
+	if city != "" && strings.HasPrefix(rest, city) {
+		if rest == city && !municipality[province] {
+			// 「海南省万宁市万宁市」「湖北省潜江市潜江市」：重复的是县级市名，
+			// 前面那个不是地级市。省直辖县级市没有地级层，市字段必须让出来，
+			// 否则「万宁市」会当地级市写进库，下游按地级市查表直接落空。
+			city, rest = "", city
+		} else {
+			rest = rest[len(city):]
+		}
+	}
+	// 县/区/旗，以及县级市（「江苏省徐州市新沂市」的「新沂市」）
+	if strings.HasSuffix(rest, "县") || strings.HasSuffix(rest, "区") ||
+		strings.HasSuffix(rest, "旗") || strings.HasSuffix(rest, "市") {
+		county = foldDupPlace(rest)
+	}
+	// 县字段里又是市名 = 「市落县」的回落产物，不是区县，直接丢
+	if county != "" && county == city {
+		county = ""
+	}
+	// 直辖市还有第三种写法：「重庆城区」「重庆郊县」——360 把片区当区返回。
+	// 这类词不是区县名（汕尾市城区才是真的），直辖市的片区一律丢掉，
+	// 否则会写出 County="城区"、division_code 落成省级码 500000。
+	if county != "" && municipality[province] {
+		switch county {
+		case "城区", "郊县", "市辖区", "市区", "市":
+			county = ""
 		}
 	}
 	if province == "" {
 		province = NormProvince(region)
+		if province == "" {
+			return "", "", "", isp
+		}
+		// 兜底认出的省没切过前缀 ⇒ 后面几级不可信，宁缺勿错只留省
+		return province, "", "", isp
 	}
 	// 非中国一级行政区（外国名等）不算省，整条降级为无省级
 	if _, ok := ProvinceFull[province]; !ok {
@@ -150,6 +203,41 @@ func Parse360Region(data string) (province, city, county, isp string) {
 		city = province + "市"
 	}
 	return province, city, county, isp
+}
+
+// longestProvincePrefix 从头部切出省级简称（「新疆和田…」→ 新疆 / 5 字节）。
+// 取最长匹配，避免「海南」抢走「海南藏族自治州」之外的更短写法。
+func longestProvincePrefix(rest string) (string, int) {
+	best, bestN := "", 0
+	for full, p := range ProvinceFull {
+		if len(full) > bestN && strings.HasPrefix(rest, full) {
+			best, bestN = p, len(full)
+		}
+	}
+	return best, bestN
+}
+
+// firstDivSuffix 找 rest 里最先出现的第三级区划后缀（市/地区/自治州/州/盟），
+// 返回其后缀起始下标与字节长度；下标 0 不算（「市中区」「市辖区」是区县名）。
+//
+// 「州」要单独防一手：广州市 / 苏州市 / 杭州市 里的「州」在「市」之前，
+// 按「最早出现」会切出「广州」+「市」。所以「州」后面紧跟「市」的不算后缀；
+// 「XX自治州」「阿坝州汶川县」这种才是真的第三级。
+func firstDivSuffix(rest string) (int, int) {
+	bestI, bestN := -1, 0
+	for _, suf := range []string{"市", "地区", "自治州", "州", "盟"} {
+		i := strings.Index(rest, suf)
+		if i <= 0 {
+			continue
+		}
+		if suf == "州" && strings.HasPrefix(rest[i+len(suf):], "市") {
+			continue // 「广州」+「市」，不是州级
+		}
+		if bestI < 0 || i < bestI || (i == bestI && len(suf) > bestN) {
+			bestI, bestN = i, len(suf)
+		}
+	}
+	return bestI, bestN
 }
 
 // ParseIP2Region 解析 ip2region 结果串，v4/v6 布局不同：

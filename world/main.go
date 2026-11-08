@@ -4,7 +4,11 @@
 //   dbip-city-lite  →  GeoLite2-City  →  CN-LOCATION
 //
 // 这样非中国大陆由 maxmind/dbip 填充，中国大陆用多源扫描结果，
-// 输出字段统一（country/subdivisions/city/district/location/isp/type）。
+// 输出字段统一（country/subdivisions/city/district/location/isp）。
+//
+// 两阶段契约：中间产物 CN-LOCATION.mmdb 带 division_code（GB/T 2260），
+// 本阶段拿它查政府驻地坐标；写入终库前由 stripBuildOnly 剥掉，
+// 对外的 LEMON-LOCATION.mmdb 不带这个内部字段。
 package main
 
 import (
@@ -69,8 +73,9 @@ type cnRec struct {
 	District struct {
 		Names map[string]string `maxminddb:"names"`
 	} `maxminddb:"district"`
-	ISP          string `maxminddb:"isp"`
-	Type         string `maxminddb:"type"`
+	ISP string `maxminddb:"isp"`
+	// division_code 来自中间库 CN-LOCATION.mmdb，只用于查政府驻地坐标，
+	// 不会写进终库（由 stripBuildOnly 剥掉）。
 	DivisionCode uint32 `maxminddb:"division_code"`
 }
 
@@ -362,6 +367,17 @@ func (e *ip2locDB) enhance(rec mmdbtype.Map, addr netip.Addr) {
 	}
 }
 
+// stripBuildOnly 在写入终库前剥掉构建期内部字段。
+//
+// division_code 只存在于中间库 CN-LOCATION.mmdb：merge 写它，是为了让本阶段
+// 能按区县码查政府驻地坐标、让下一版 -prev 蒸馏能校验县归属。坐标算完它就
+// 没有用了，也不该进对外契约。放在 insert 里统一做，保证 base / dbip /
+// maxmind / enhance / CN 覆盖五条路径都不会把它漏进 LEMON-LOCATION.mmdb。
+func stripBuildOnly(rec mmdbtype.Map) mmdbtype.Map {
+	delete(rec, "division_code")
+	return rec
+}
+
 func main() {
 	cnPath := flag.String("cn", "CN-LOCATION.mmdb", "CN 精确层")
 	out := flag.String("out", "LEMON-LOCATION.mmdb", "输出全球库")
@@ -390,7 +406,7 @@ func main() {
 
 	insertFail := 0
 	insert := func(p netip.Prefix, rec mmdbtype.Map) {
-		if err := tree.Insert(toIPNet(p), rec); err != nil {
+		if err := tree.Insert(toIPNet(p), stripBuildOnly(rec)); err != nil {
 			insertFail++
 		}
 	}
@@ -511,14 +527,9 @@ func main() {
 				if r.ISP != "" {
 					rec["isp"] = mmdbtype.String(r.ISP)
 				}
-				if r.Type != "" {
-					rec["type"] = mmdbtype.String(r.Type)
-				}
-				if r.DivisionCode != 0 {
-					rec["division_code"] = mmdbtype.Uint32(r.DivisionCode)
-				}
 				// 境内坐标不取 GeoLite2（中国只有国家级默认点，会和省打架），
-				// 用区划代码查政府驻地：区县精确、市/省按质心回退。
+				// 用中间库带来的区划码查政府驻地：区县精确、市/省按质心回退。
+				// 码只服务于这一步，写入终库前 insert 会把它剥掉。
 				if lng, lat, radius, ok := coords.lookup(r.DivisionCode); ok {
 					rec["location"] = mmdbtype.Map{
 						"latitude":        mmdbtype.Float64(lat),

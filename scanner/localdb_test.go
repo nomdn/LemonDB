@@ -18,7 +18,7 @@ func TestLocalDBsOnForeignV6(t *testing.T) {
 	if s.geocnDB, err = maxminddb.Open("../dbs/GeoCN.mmdb"); err != nil {
 		t.Fatalf("geocn: %v", err)
 	}
-	s.division = loadDivision("../dbs/full.txt")
+	s.div = loadDivision("../dbs/ok_data_level3.csv")
 
 	foreign := []string{
 		"2606:4700::1111",   // Cloudflare US
@@ -43,7 +43,7 @@ func TestBeijingSourceBreakdown(t *testing.T) {
 	if s.geocnDB, err = maxminddb.Open("../dbs/GeoCN.mmdb"); err != nil {
 		t.Fatalf("geocn: %v", err)
 	}
-	s.division = loadDivision("../dbs/full.txt")
+	s.div = loadDivision("../dbs/ok_data_level3.csv")
 	_ = err
 
 	cases := []string{

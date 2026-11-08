@@ -16,9 +16,12 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/signal"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/ip2location/ip2location-go/v9"
@@ -26,6 +29,7 @@ import (
 	maxminddb "github.com/oschwald/maxminddb-golang/v2"
 	"resty.dev/v3"
 
+	"lemondb/divtable"
 	"lemondb/norm"
 )
 
@@ -71,7 +75,7 @@ type scanner struct {
 	maxmindDB  *maxminddb.Reader
 	dbipDB     *maxminddb.Reader
 	ip2locDB   *ip2location.DB
-	division   map[int]string
+	div        *divtable.Table // 上游区划表（AreaCity ok_data_level3.csv）
 	countyCity map[string]string // "县|省" → 市：只有县没有市时用来补市
 	lbsKey     string
 	lbsSK      string
@@ -98,6 +102,10 @@ type scanner struct {
 	pfxUsed    int             // 当前前缀已用探针数
 	teo        *teoState       // 腾讯 EO 控制台通道（省级+市级，批量 100/次）
 	remoteCache sync.Map       // "ip|src" → answer：普查阶段批量预取的远程单点源结果
+
+	// 有县无市时投票补市用：地级市「名→码」+「市码→下辖县集合」
+	cityCode    map[string]int          // 地级市「名 → 码」（只收 xx100 这一级）
+	cityDist    map[int]map[string]bool // 市码 → 下辖县名集合：校验候选市是否真的管这个县
 	biliWorkers int            // bilibili 并发数（限速仍在 throttle 里，66ms/次）
 	census     bool            // v4 走 TEO 采样普查（关掉则逐块探针，可用 360 拿县级）
 }
@@ -125,16 +133,21 @@ func (s *scanner) bilibili(ip string) answer {
 	return a
 }
 
+// biliReply B 站 ip_service 的响应。isp 字段仍在 JSON 里，但解析后不消费：
+// 它对 BGP / Anycast / 云上 IP 会随意返「移动 / 电信 / 联通」之一，不是真实
+// 运营商归属（见 parseBilibiliAnswer）。
+type biliReply struct {
+	Code int `json:"code"`
+	Data struct {
+		Province string `json:"province"`
+		City     string `json:"city"`
+		ISP      string `json:"isp"`
+	} `json:"data"`
+}
+
 func (s *scanner) bilibiliFetch(ip string) answer {
 	s.throttle(&s.lastBili, s.biliEvery)
-	var w struct {
-		Code int `json:"code"`
-		Data struct {
-			Province string `json:"province"`
-			City     string `json:"city"`
-			ISP      string `json:"isp"`
-		} `json:"data"`
-	}
+	var w biliReply
 	r, err := s.biliClient.R().SetQueryParam("ip", ip).SetResult(&w).Get("https://api.live.bilibili.com/ip_service/v1/ip_service/get_ip_addr")
 	if err != nil || r.IsError() || w.Code != 0 {
 		if debugBili {
@@ -142,7 +155,23 @@ func (s *scanner) bilibiliFetch(ip string) answer {
 		}
 		return answer{}
 	}
-	return answer{Src: "bilibili", Province: norm.NormProvince(w.Data.Province), City: w.Data.City, ISP: norm.NormISP(w.Data.ISP)}
+	return parseBilibiliAnswer(w)
+}
+
+// parseBilibiliAnswer 只取省 / 市，ISP 主动丢掉。
+//
+// 运营商只认 teo / whois / ip2locationasn / geoliteasn 四个可信源，bilibili
+// 不在其中：它对 BGP / Anycast / 云上 IP 一律返「移动 / 电信 / 联通」之一，
+// 等于给这类段随机挂一个家宽运营商。360 同理（数据过老），已在 parse360Answer
+// 里掐掉。这里在源头掐掉还有两个好处：sig() 不再被这种随机 ISP 抖动切碎段，
+// Primary.ISP / Sources["bilibili_city"] 也不会再带脏值。
+// 地理信息仍采信：B 站给市最准（v6 85.8%），地理投票里的优先级不变。
+func parseBilibiliAnswer(w biliReply) answer {
+	return answer{
+		Src:      "bilibili",
+		Province: norm.NormProvince(w.Data.Province),
+		City:     w.Data.City,
+	}
 }
 
 func (s *scanner) ip360(ip string) answer {
@@ -187,10 +216,20 @@ func (s *scanner) ip360(ip string) answer {
 	if err := json.Unmarshal(r.Bytes(), &w); err != nil || w.Errno != 0 {
 		return answer{}
 	}
-	p, c, ct, isp := norm.Parse360Region(w.Data)
-	a := answer{Src: "360", Province: p, City: c, County: ct, ISP: isp}
+	a := parse360Answer(w.Data)
 	s.remoteCache.Store(key, a)
 	return a
+}
+
+// parse360Answer 把 360 的 data 串转成 answer。
+//
+// 运营商只认 teo / whois / ip2locationasn / geoliteasn 四个可信源，360 不在其中：
+// 它的 ISP 停在铁通/网通/地方有线并入之前，实测还有把省名、企业名当运营商返
+// 的脏值。360 唯一不可替代的价值是「远程能到县」，ISP 主动丢掉 —— 历史 seg
+// 里的老值只要留在 Primary.ISP 上，就会一路赢到落库。
+func parse360Answer(data string) answer {
+	p, c, ct, _ := norm.Parse360Region(data)
+	return answer{Src: "360", Province: p, City: c, County: ct}
 }
 
 // remotePrefetch 普查前批量预取远程单点源：bilibili（v4/v6）+ 360（仅 v4）。
@@ -244,22 +283,9 @@ func (s *scanner) geocn(ip string) answer {
 	if err := s.geocnDB.Lookup(netip.MustParseAddr(ip)).Decode(&rec); err != nil || rec.DivisionCode == 0 {
 		return answer{}
 	}
-	code := int(rec.DivisionCode)
-	// 行政区字典里是「北京市 / 江苏省」全称，统一收敛到 norm 的短名，
-	// 否则与 ip2region/TEO/floor 的「北京 / 江苏」对不上，段会碎且误触发省不一致仲裁
-	province := norm.NormProvince(s.division[(code/10000)*10000])
-	city := s.division[(code/100)*100]
-	district := s.division[code]
+	province, city, district := divAt(s.div, int(rec.DivisionCode))
 	if province == "" {
 		return answer{}
-	}
-	// division 里省级只有「省/直辖市」时，city 会回落成省名（湖南 → 湖南省）。
-	// 那不是市，必须清掉，否则会被当成市级精度写进库。
-	if city != "" && norm.NormProvince(city) == province {
-		city = ""
-	}
-	if district != "" && norm.NormProvince(district) == province {
-		district = ""
 	}
 	return answer{Src: "geocn", Province: province, City: city, County: district, ISP: norm.NormISP(rec.ISP)}
 }
@@ -479,9 +505,14 @@ func (s *scanner) quickAll(ip string, v4 bool) (answer, map[string]answer) {
 			best.County = g.County
 		}
 	}
-	// 只有县没有市（360 常见）：用行政区字典反推市
+	// 只有县没有市（360 常见）：先从陪跑源的市解析里投票，候选市必须真的
+	// 下辖这个县才采用；投不出来再退回行政区字典（省直辖县在字典里没有市，
+	// 保持市为空才是对的）。
 	if best.City == "" && best.County != "" {
-		best.City = s.cityByCounty(best.Province, best.County)
+		best = s.fillCity(best, all)
+		if best.City == "" {
+			best.City = s.cityByCounty(best.Province, best.County)
+		}
 	}
 	return best, all
 }
@@ -529,6 +560,10 @@ var srcPrio = map[string]int{"360": 1, "bilibili": 2, "teo": 3, "zx": 4, "ip2reg
 
 // fillCity 有省无市时，从「同省的陪跑源」里投票补市：票多者胜，平票按源优先级。
 // 不这么补的话，主源（比如 TEO 只给省）会把陪跑源已经答出的市白白丢掉。
+//
+// 主源已经有县时额外加一道闸：候选市必须真的下辖这个县（cityHasCounty）。
+// 360 对省直辖县级行政区（海南定安、湖北神农架）只给县不给市，硬填
+// 「海口市」比空着更糟——这条闸就是防这个。
 func (s *scanner) fillCity(primary answer, sources map[string]answer) answer {
 	if primary.City != "" || primary.Province == "" {
 		return primary
@@ -544,17 +579,39 @@ func (s *scanner) fillCity(primary answer, sources map[string]answer) answer {
 			cand[a.City] = a
 		}
 	}
-	bestCity, bestN := "", 0
-	for c, n := range counts {
-		if n > bestN || (n == bestN && srcPrio[cand[c].Src] < srcPrio[cand[bestCity].Src]) {
-			bestCity, bestN = c, n
-		}
-	}
-	if bestCity == "" {
+	if len(counts) == 0 {
 		return primary
 	}
-	a := cand[bestCity]
-	primary.City = a.City
+	cities := make([]string, 0, len(counts))
+	for c := range counts {
+		cities = append(cities, c)
+	}
+	// 票多者先试；平票按源优先级，再按名字，保证同一份输入结果固定
+	sort.Slice(cities, func(i, j int) bool {
+		ci, cj := cities[i], cities[j]
+		if counts[ci] != counts[cj] {
+			return counts[ci] > counts[cj]
+		}
+		if srcPrio[cand[ci].Src] != srcPrio[cand[cj].Src] {
+			return srcPrio[cand[ci].Src] < srcPrio[cand[cj].Src]
+		}
+		return ci < cj
+	})
+	pick := cities[0]
+	if primary.County != "" {
+		pick = ""
+		for _, c := range cities {
+			if s.cityHasCounty(c, primary.County) {
+				pick = c
+				break
+			}
+		}
+		if pick == "" {
+			return primary // 没有哪个市认领这个县：保持市为空，交给下游字典/清洗
+		}
+	}
+	a := cand[pick]
+	primary.City = s.canonCity(a.City)
 	if primary.County == "" {
 		primary.County = a.County
 	}
@@ -925,8 +982,22 @@ func (s *scanner) verifyAndFlush(out *bufio.Writer) {
 						if cand.Src == "" || cand.City == "" || cand.Province != seg.Primary.Province {
 							continue
 						}
+						// 主源已经有县（360 对省直辖县只给县不给市）：候选市必须真的
+						// 下辖这个县才采用，而且不能拿它自己的县冲掉主源的县——
+						// B 站只到市，cand.County 多半为空，覆盖过去等于把县丢了。
+						if seg.Primary.County != "" {
+							if !s.cityHasCounty(cand.City, seg.Primary.County) {
+								continue
+							}
+							seg.Sources[cand.Src+"_city"] = cand
+							seg.Primary.City = s.canonCity(cand.City)
+							if seg.Primary.ISP == "" {
+								seg.Primary.ISP = cand.ISP
+							}
+							break
+						}
 						seg.Sources[cand.Src+"_city"] = cand
-						seg.Primary.City = cand.City
+						seg.Primary.City = s.canonCity(cand.City)
 						seg.Primary.County = cand.County // 市县同源，保证不自相矛盾
 						if seg.Primary.ISP == "" {
 							seg.Primary.ISP = cand.ISP
@@ -942,9 +1013,13 @@ func (s *scanner) verifyAndFlush(out *bufio.Writer) {
 						seg.Primary.County = c.County
 					}
 				}
-				// 兜底：任何情况下「有县无市」都用字典补市，避免库里出现「江苏 泉山区」这种残记录
+				// 兜底：有县无市先由陪跑源投票（候选市必须真的下辖该县），
+				// 投不出来再退回行政区字典。海南定安/湖北神农架这类省直辖县
+				// 两样都给不出市，保持「省+县、无市」才是对的。
 				if seg.Primary.City == "" && seg.Primary.County != "" {
-					if ct := s.cityByCounty(seg.Primary.Province, seg.Primary.County); ct != "" {
+					if v := s.fillCity(seg.Primary, seg.Sources); v.City != "" {
+						seg.Primary = v
+					} else if ct := s.cityByCounty(seg.Primary.Province, seg.Primary.County); ct != "" {
 						seg.Primary.City = ct
 					}
 				}
@@ -1122,6 +1197,10 @@ type state struct {
 	Day     string          `json:"day"`
 }
 
+// 收到 SIGTERM/SIGINT 后置位：扫描循环在下一个前缀前收尾（flush 段表 + 落盘状态），
+// 直接被打死会丢掉最近 19 个已扫前缀的记录，下一轮还得重扫。
+var stopReq atomic.Bool
+
 func loadState(p string) *state {
 	st := &state{Done: map[string]bool{}, Day: time.Now().Format("2006-01-02")}
 	if b, err := os.ReadFile(p); err == nil {
@@ -1145,25 +1224,254 @@ func (st *state) save(p string) {
 	os.Rename(tmp, p)
 }
 
-func loadDivision(path string) map[int]string {
-	m := map[int]string{}
-	f, err := os.Open(path)
+// loadDivision 读上游区划表（AreaCity ok_data_level3.csv）。
+// 换掉 GeoCN 的 full.txt 是为了拿到 pid / deep：那份只有「码 <TAB> 名」两列，
+// 父级得按 code/100*100 推，省直辖县级市会推到一个根本不存在的市码。
+func loadDivision(path string) *divtable.Table {
+	t, err := divtable.Load(path)
 	if err != nil {
-		return m
+		fmt.Println("division:", err)
+		return nil
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		parts := strings.SplitN(sc.Text(), "\t", 2)
-		if len(parts) == 2 {
-			var code int
-			fmt.Sscanf(parts[0], "%d", &code)
-			if fields := strings.Fields(parts[1]); len(fields) > 0 {
-				m[code] = fields[0]
+	return t
+}
+
+// divName 码 → 全名；表没加载或查不到时返回空串。
+func (s *scanner) divName(code int) string {
+	if s.div == nil || code <= 0 {
+		return ""
+	}
+	return s.div.Name(uint32(code))
+}
+
+// divAt 按 adcode 拆「省/市/县」三档名字。
+//
+// 三条硬规则：
+//
+//  ① **市级码没有区县**。早先 district 直接取同码的名字，于是 city 和 county
+//     同值（「宿迁市/宿迁市」）——这就是「市落县」的主因：下游再也分不清
+//     「只到市级」和真区县，adcode 还会按市级码写 division_code，真县回填也被
+//     这个占位挡住。判据是表里的层级，不是名字相等。
+//  ② **直辖市按代码判，不按名字判**。110000/120000/310000/500000 这四个省的
+//     地级层是虚的：北京/天津/上海的市级行与省同名（110100 北京市），重庆更怪，
+//     区划表把市辖区拆成「重庆城区 500100 / 重庆郊县 500200」，压根没有
+//     「重庆市」这个市级行。所以直辖市的市名一律取「省名+市」，否则库里会出现
+//     「重庆/重庆城区/万州区」这种查不到市的记录。
+//     反过来说，**不能**用 norm.NormProvince(city)==province 判「省即市」——
+//     那会把吉林省的吉林市（220200）一起误杀，整个吉林省的段都没了市。
+//  ③ 占位行（「市辖区」「省直辖县级行政区划」）不是市也不是县。
+func divAt(t *divtable.Table, code int) (province, city, county string) {
+	if code <= 0 || t == nil {
+		return "", "", ""
+	}
+	provCode := code / 10000 * 10000
+	// 注意：省名为空（港澳台不在 norm 的省份表里）也要继续往下拆，旧实现就是这样，
+	// 调用方自己按 province=="" 决定要不要这条记录
+	province = norm.NormProvince(t.Name(uint32(provCode)))
+	r := t.Get(uint32(code))
+	if r == nil {
+		// 表里没有这个码（新设/已撤销，上游版本比数据源旧）：至少保住省级，
+		// 市按老口径找父码，别整条丢掉
+		city = t.Name(uint32(code / 100 * 100))
+		if isPlaceholderDiv(city) {
+			city = ""
+		}
+		return province, city, ""
+	}
+	municipality := isMunicipalityCode(provCode)
+	switch r.Level {
+	case divtable.Province:
+		return province, "", ""
+	case divtable.City:
+		if municipality {
+			return province, province + "市", "" // 直辖市的市级码也算「省即市」
+		}
+		if !isPlaceholderDiv(r.Name) {
+			city = r.Name
+		}
+		return province, city, ""
+	}
+	// 县级：父级走表里的 pid。省直辖县级市（万宁 469006）的父是省，
+	// ParentCity 给 0，市字段就该留空——它不是地级市，硬填海口比空着更糟。
+	if municipality {
+		city = province + "市"
+	} else if pc := t.ParentCity(uint32(code)); pc != 0 {
+		city = t.Name(pc)
+	}
+	county = r.Name
+	if isPlaceholderDiv(city) {
+		city = ""
+	}
+	if county != "" && (isPlaceholderDiv(county) || county == city) {
+		county = ""
+	}
+	return province, city, county
+}
+
+// isMunicipalityCode 直辖市省级码（北京/天津/上海/重庆）。
+func isMunicipalityCode(provCode int) bool {
+	switch provCode {
+	case 110000, 120000, 310000, 500000:
+		return true
+	}
+	return false
+}
+
+// isPlaceholderDiv 区划表里的占位行，不是真行政区，落库只会变成
+// 「省直辖县级行政区划」这种垃圾市名。
+func isPlaceholderDiv(name string) bool {
+	switch name {
+	case "市", "县", "市辖区", "省直辖县级行政区划", "自治区直辖县级行政区划":
+		return true
+	}
+	return false
+}
+
+// buildCityIndex 建两张表，给「有县无市」补市时校验归属：
+//
+//	cityCode：地级市名 → 码（只收 xx100 这一级，直辖市 110100 也在内）
+//	cityDist：市码 → 下辖县名集合
+//
+// 与 merge 侧的 cityOnly/cityDist 同口径：投票补市时必须确认「这个市真的管这个县」。
+func buildCityIndex(t *divtable.Table) (map[string]int, map[int]map[string]bool) {
+	cityCode := map[string]int{}
+	cityDist := map[int]map[string]bool{}
+	if t == nil {
+		return cityCode, cityDist
+	}
+	for _, r := range t.Rows() {
+		switch r.Level {
+		case divtable.City:
+			if cur, ok := cityCode[r.Name]; !ok || int(r.Code) < cur {
+				cityCode[r.Name] = int(r.Code) // 取最小码，避免遍历顺序影响结果
+			}
+		case divtable.County:
+			// 父市直接用表里的 pid：省直辖县级市没有地级市父级，不进这张表
+			if pc := t.ParentCity(r.Code); pc != 0 {
+				if cityDist[int(pc)] == nil {
+					cityDist[int(pc)] = map[string]bool{}
+				}
+				cityDist[int(pc)][r.Name] = true
 			}
 		}
 	}
-	return m
+	return cityCode, cityDist
+}
+
+// canonCity 把源给的市名规范成区划表里的写法（「宿迁」→「宿迁市」）。
+// 源经常省掉后缀，不统一的话库里会同时出现「宿迁」「宿迁市」两种写法。
+func (s *scanner) canonCity(city string) string {
+	if city == "" {
+		return ""
+	}
+	if kc := s.cityCode[city]; kc != 0 {
+		if n := s.divName(kc); n != "" {
+			return n
+		}
+		return city
+	}
+	for _, suf := range []string{"市", "地区", "州", "盟"} {
+		if kc := s.cityCode[city+suf]; kc != 0 {
+			if n := s.divName(kc); n != "" {
+				return n
+			}
+			return city + suf
+		}
+	}
+	return city
+}
+
+// isCityLevel 该名字在区划表里是地级市（含直辖市本级），不是区县。
+// 用来拦「市名被塞进县字段」：ipv6wry 的第四段、360 的「地区+县」粘连都会这样。
+// 县字段一旦被市名占住，merge 就跳过真县回填（`if County != "" break`），
+// adcode 也会落成市级码，整段降级成「只到市」还看不出来。
+func (s *scanner) isCityLevel(name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	if isPlaceholderDiv(name) {
+		return true // 「市辖区」「省直辖县级行政区划」这类占位写法，都不是真区县
+	}
+	if s.cityCode[name] != 0 {
+		return true
+	}
+	// 「宿迁」/「宿迁市」、「大理」/「大理白族自治州」这类后缀差都认
+	for _, suf := range []string{"市", "地区", "州", "盟"} {
+		if s.cityCode[name+suf] != 0 || s.cityCode[strings.TrimSuffix(name, suf)] != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// cityHasCounty 该市是否真的下辖这个县（容忍「铁西」/「铁西区」这类后缀差）。
+func (s *scanner) cityHasCounty(city, county string) bool {
+	if city == "" || county == "" {
+		return false
+	}
+	kc := s.cityCode[s.canonCity(city)]
+	if kc == 0 {
+		return false
+	}
+	set := s.cityDist[kc]
+	if len(set) == 0 {
+		return false
+	}
+	if set[county] {
+		return true
+	}
+	for _, suf := range []string{"市", "区", "县", "旗", "盟", "州"} {
+		if set[strings.TrimSuffix(county, suf)] || set[county+suf] {
+			return true
+		}
+	}
+	return false
+}
+
+// buildCountyCity 建「县|省 → 市」反查，给「只有县没有市」的段补市。
+//
+// 两个坑：
+//   - 遍历顺序必须固定。以前直接 range map，同省同名县（铁西区：沈阳/鞍山）
+//     谁最后写谁赢，同一份区划表每次构建补出来的市都可能不同。
+//   - 同省多个市共用同一县名时，光看名字定不了市，按「宁缺勿错」不收录，
+//     并把键返回出去，让日志能看见跳过了哪些。
+func buildCountyCity(t *divtable.Table) (map[string]string, []string) {
+	seen := map[string]string{}
+	var ambiguous []string
+	if t == nil {
+		return seen, ambiguous
+	}
+	// Rows 已按码升序，遍历顺序固定。以前直接 range map，同省同名县
+	// （铁西区：沈阳/鞍山）谁最后写谁赢，每次构建补出来的市都可能不同。
+	for _, r := range t.Rows() {
+		if r.Level != divtable.County {
+			continue // 省/市本级跳过，只收区县
+		}
+		pc := t.ParentCity(r.Code)
+		if pc == 0 {
+			// 省直辖县级市/县（469xxx/429xxx/419xxx/659xxx）在区划里没有地级市
+			// 父级，补出去就是脏值
+			continue
+		}
+		cityName, provName := t.Name(pc), t.Name(t.ParentProvince(r.Code))
+		prov := norm.NormProvince(provName)
+		if cityName == "" || prov == "" || cityName == provName || isPlaceholderDiv(cityName) {
+			continue
+		}
+		key := r.Name + "|" + prov
+		if prev, ok := seen[key]; ok {
+			if prev != cityName {
+				ambiguous = append(ambiguous, key)
+			}
+			continue
+		}
+		seen[key] = cityName
+	}
+	for _, k := range ambiguous {
+		delete(seen, k)
+	}
+	return seen, ambiguous
 }
 
 func mustConfig(path string, v6 bool) *ip2regionSvc.Config {
@@ -1202,6 +1510,17 @@ func main() {
 	no360 := flag.Bool("no-360", false, "跳过 360（被 403 封时避免请求挂到超时）")
 	shard := flag.String("shard", "", "分片 i/n（按列表行号取模，多进程并行用）")
 	flag.Parse()
+
+	// 收尾守护用 pkill/taskkill 接管槽位，这里只置标志、不立刻退出，
+	// 让当前前缀跑完并把 seg 缓冲与状态刷盘，下一轮才不用重扫
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		if sig, ok := <-sigCh; ok {
+			fmt.Println("收到终止信号", sig, "：当前前缀跑完就落盘退出")
+			stopReq.Store(true)
+		}
+	}()
 
 	// 分片：多进程各跑 i/n，前缀互不重叠，产出直接拼接即可
 	shardIdx, shardN := 0, 1
@@ -1284,23 +1603,22 @@ func main() {
 
 	s.teoInit(*teoConfPath)
 
-	s.division = loadDivision(*dbs + "/full.txt")
-	// 县 → 市 反查（带省名做键，避免「朝阳区」这种跨省同名）
-	s.countyCity = map[string]string{}
-	for code, name := range s.division {
-		pc, cc := code/10000*10000, code/100*100
-		if code == pc || code == cc {
-			continue // 省/市本级跳过，只收区县
+	s.div = loadDivision(*dbs + "/ok_data_level3.csv")
+	s.cityCode, s.cityDist = buildCityIndex(s.div)
+	var skipped []string
+	s.countyCity, skipped = buildCountyCity(s.div)
+	if len(skipped) > 0 {
+		// 同省多市共用同一县名（铁西区在沈阳也在鞍山）：光看名字定不了市，
+		// 收录了也是抛硬币。宁缺勿错——不补市，让它留在市级。
+		sample := skipped
+		if len(sample) > 6 {
+			sample = sample[:6]
 		}
-		cityName, provName := s.division[cc], s.division[pc]
-		prov := norm.NormProvince(provName)
-		if cityName == "" || prov == "" || cityName == provName {
-			continue
-		}
-		s.countyCity[name+"|"+prov] = cityName
+		fmt.Printf("县→市反查: 收录 %d 条 / 同省同名无法消歧跳过 %d 条（如 %s）\n",
+			len(s.countyCity), len(skipped), strings.Join(sample, "、"))
 	}
 	fmt.Printf("本地库就绪: ip2region=%v geocn=%v maxmind=%v dbip=%v ip2loc=%v division=%d | floor=%d段/%d片段\n",
-		s.ip2r != nil, s.geocnDB != nil, s.maxmindDB != nil, s.dbipDB != nil, s.ip2locDB != nil, len(s.division), floorCount, len(floorPieces))
+		s.ip2r != nil, s.geocnDB != nil, s.maxmindDB != nil, s.dbipDB != nil, s.ip2locDB != nil, s.div.Len(), floorCount, len(floorPieces))
 
 	granFor := func(cidr string) int {
 		if strings.Contains(cidr, ":") {
@@ -1328,6 +1646,10 @@ func main() {
 		n := 0
 		row := 0
 		for sc.Scan() {
+			if stopReq.Load() {
+				fmt.Println("收到终止信号，落盘退出")
+				break
+			}
 			cidr := strings.TrimSpace(sc.Text())
 			// 分片必须按「文件行号」算，不能按「未完成行号」算：
 			// 断点续跑时已完成的行会被跳过，用过滤后的行号会让分片整体错位，
@@ -1363,6 +1685,9 @@ func main() {
 
 	if *prefixes != "" {
 		for _, cidr := range strings.Split(*prefixes, ",") {
+			if stopReq.Load() {
+				break
+			}
 			cidr = strings.TrimSpace(cidr)
 			if cidr == "" || st.Done[cidr] {
 				continue

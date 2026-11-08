@@ -200,12 +200,20 @@ func main() {
 	v6only := flag.Bool("v6", false, "只查 v6")
 	v4only := flag.Bool("v4", false, "只查 v4")
 	coverList := flag.String("cover", "", "覆盖面检查：从该公告段列表随机取地址，看库里有没有记录")
+	ispAudit := flag.Bool("isp-audit", false, "成品库 ISP 交叉校验（注册原文 / ASN 路由 / 归一器负例）")
+	asnPath := flag.String("asn", "LEMON-ASN.mmdb", "ISP 审计用的 ASN 成品库（路由承载方旁证）")
+	floorPath := flag.String("floor", "floor.jsonl", "WHOIS 注册原文段表（注册归属旁证，与 merge 的 whois 票同源）")
+	ispMaxConflict := flag.Float64("isp-max-conflict", 0, "单个 isp 的双源反证冲突率上限，超过即失败（0=只报告，默认）")
 	flag.StringVar(&lbsKey, "lbs-key", "", "腾讯位置服务 key（回查补充源）")
 	flag.StringVar(&lbsSK, "lbs-sk", "", "腾讯位置服务 SK")
 	flag.Parse()
 
 	if *coverList != "" {
 		coverageCheck(*mmdbPath, *coverList, *samples)
+		return
+	}
+	if *ispAudit {
+		ispAuditRun(*mmdbPath, *asnPath, *floorPath, *ispMaxConflict)
 		return
 	}
 
@@ -440,4 +448,356 @@ func coverageCheck(mmdbPath, listPath string, n int) {
 			fmt.Println("  " + m)
 		}
 	}
+}
+
+type ispAuditRec struct {
+	ISP string `maxminddb:"isp"`
+}
+
+type asnAuditRec struct {
+	Org string `maxminddb:"autonomous_system_organization"`
+}
+
+type conflictKey struct {
+	isp, org string
+}
+
+// ispAuditRegressionCases 真实踩过坑的负例。两张归一表只要有一张被改回
+// 「压扁后裸 Contains」，这些就会重新命中；与数据源分歧无关，零误报，
+// 所以可以直接让 CI 红。新增条目必须来自真实 org 名 / TEO 文本。
+var ispAuditRegressionCases = []string{
+	"Jinhua Weian InfoTech Co., Ltd",
+	"JHWA Jinhua Weian InfoTech Co., Ltd",
+	"ACM NETWORKS",
+	"CM Net Servicos de Comunicacao Multimidia LTDA",
+	"Md Obaid Ullah Khan",
+	"Princess of Naradhiwas University",
+	"BURUNDI EDUCATION AND RESEARCH NETWORK - BERNET",
+	"Korea Telecom",
+}
+
+// ispAuditAllowHighConflict 借网经营的运营商：库内 isp 与 ASN 注册归属
+// 天然对不上（鹏博士/广电租三大运营商出口）。它们的高冲突率是业务事实，
+// 不是归一误判，不参与阈值判定，但报告里仍会完整列出，供人工复核。
+var ispAuditAllowHighConflict = map[string]bool{
+	"Dr. Peng": true, "China Broadnet": true, "Wasu": true,
+}
+
+// ispAuditPositiveCases 收紧短 needle 后必须仍能识别的真·运营商写法。
+// 只加负例会走向另一个极端：把「Huawei Public Cloud Service」也归成空，
+// 于是正确库反而大面积掉 ISP。这些全部来自 APNIC 注册原文 / TEO 返回文本。
+var ispAuditPositiveCases = []struct{ raw, want string }{
+	{"Huawei Public Cloud Service (Huawei Software Technologies Ltd.Co)", "Huawei Cloud"},
+	{"华为云", "Huawei Cloud"},
+	{"China Telecom", "China Telecom"},
+	{"CHINANET", "China Telecom"},
+	{"China Mobile", "China Mobile"},
+	{"China Unicom", "China Unicom"},
+	{"CERNET", "CERNET"},
+	{"Alibaba Cloud", "Alibaba Cloud"},
+	{"Tencent Cloud", "Tencent Cloud"},
+}
+
+// floorISPEntry floor.jsonl 里带 ISP 的 APNIC inetnum 区间。
+// 注册原文是「谁持有这段地址」，不是「谁在广播它」，两者不能混为一谈。
+type floorISPEntry struct {
+	start, end netip.Addr
+	isp        string
+}
+
+type floorISPIndex struct{ xs []floorISPEntry }
+
+func loadFloorISP(path string) (*floorISPIndex, error) {
+	fh, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer fh.Close()
+	ix := &floorISPIndex{}
+	sc := bufio.NewScanner(fh)
+	sc.Buffer(make([]byte, 1024*1024), 8*1024*1024)
+	for sc.Scan() {
+		var row struct {
+			Start string `json:"start"`
+			End   string `json:"end"`
+			ISP   string `json:"isp"`
+		}
+		if json.Unmarshal(sc.Bytes(), &row) != nil || row.ISP == "" {
+			continue
+		}
+		s, e1 := netip.ParseAddr(row.Start)
+		e, e2 := netip.ParseAddr(row.End)
+		if e1 != nil || e2 != nil || s.Is4() != e.Is4() {
+			continue
+		}
+		ix.xs = append(ix.xs, floorISPEntry{s, e, row.ISP})
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(ix.xs, func(i, j int) bool {
+		if c := ix.xs[i].start.Compare(ix.xs[j].start); c != 0 {
+			return c < 0
+		}
+		return ix.xs[i].end.Compare(ix.xs[j].end) < 0
+	})
+	return ix, nil
+}
+
+// lookup 取覆盖 ip 的最精确注册区间（inetnum 有父子重叠，回看 16 条足够）。
+func (ix *floorISPIndex) lookup(ip netip.Addr) string {
+	i := sort.Search(len(ix.xs), func(i int) bool { return ix.xs[i].start.Compare(ip) > 0 }) - 1
+	for k := 0; i-k >= 0 && k < 16; k++ {
+		e := ix.xs[i-k]
+		if e.start.Compare(ip) <= 0 && e.end.Compare(ip) >= 0 {
+			return e.isp
+		}
+	}
+	return ""
+}
+
+type ispVerdict int
+
+const (
+	ispUnknown ispVerdict = iota
+	ispRegSupport
+	ispRouteDiff
+	ispRegLag
+	ispDoubleConflict
+)
+
+// classifyISP 三方裁决，reg / asnOrg 已归一成标准名（空 = 该源没给出可用答案）。
+//
+//   - 注册 + ASN 同时反对    → 双源反证，才可能是库写错（唯一硬判据）
+//   - 只有 ASN 反对          → 路由承载差异：云厂商借运营商 ASN 广播，
+//     49.4.0.0/17 的 APNIC 注册原文是 HWCSNET / Huawei Public Cloud
+//     Service，TEO 实测也是华为云，ASN 库却记联通 —— 库没错，是旁证视角不同
+//   - 只有注册反对           → 注册滞后：地址转售 / WHOIS 未更新
+func classifyISP(isp, reg, asnOrg string) ispVerdict {
+	regOppose := reg != "" && reg != isp
+	asnOppose := asnOrg != "" && asnOrg != isp
+	switch {
+	case regOppose && asnOppose:
+		return ispDoubleConflict
+	case regOppose:
+		return ispRegLag
+	case asnOppose:
+		return ispRouteDiff
+	case reg == isp || asnOrg == isp:
+		return ispRegSupport
+	default:
+		return ispUnknown
+	}
+}
+
+// oppositeOf 从两个反对方里挑一个做报告的组合键。
+func oppositeOf(isp, reg, asnOrg string) string {
+	if reg != "" && reg != isp {
+		return reg
+	}
+	return asnOrg
+}
+
+// ispAuditRun 成品库的 ISP 交叉校验：注册原文 + ASN 路由 + 归一器负例。
+//
+// 归一误判不会让构建报错：省/市/县 check 全过、pipeline rc=0，唯独 isp
+// 一直没人校验，所以「Jinhua Weian → 华为云」能一路走到发布，直到用户拿
+// 某个域名的 A 记录查库才发现。
+//
+// 判据不能只拿 ASN org 当金标准：49.4.0.0/17、116.63.0.0/16 的 APNIC
+// 注册原文是 HWCSNET / Huawei Public Cloud Service，TEO 实测也是华为云，
+// 但两个 ASN 库记的是联通/电信（路由承载方）。上一版审计把这批算成
+//「华为云 40.6% 冲突」，连正确的库都会被 -isp-max-conflict 误杀。
+// 现在只有「注册 + ASN 两个独立源同时反对库内 isp」才计硬冲突；单源分歧
+// 按路由差异 / 注册滞后分类报告，不判死。阈值默认 0（只报告）。
+//
+// 注意 floor.jsonl 同时也是 merge 里 whois 票的输入（floorAt / fPieces），
+// 两者同源。所以「注册原文与库内 isp 一致」并不自动等于独立验证：whois
+// 单票投出的段用同一份数据验自己，必然一致。注册原文在这里只是「注册
+// 层面」的一票旁证，只有与 ASN 路由旁证同时反对才有判错力；「仅注册
+// 支持」的段单独列出来，宽口径一致率不能当正确率用。
+func ispAuditRun(locPath, asnPath, floorPath string, maxRatio float64) {
+	// 归一器自身的回归门禁：零误报，先于任何库读取执行。
+	for _, s := range ispAuditRegressionCases {
+		if got := CanonicalISP(s); got != "" {
+			fmt.Printf("!! 归一器回归失败：CanonicalISP(%q) = %q（短 needle 又从词中间起跳了）\n", s, got)
+			os.Exit(1)
+		}
+		if got := NormISP(s); got != "" {
+			fmt.Printf("!! 归一器回归失败：NormISP(%q) = %q\n", s, got)
+			os.Exit(1)
+		}
+	}
+	// 反向门禁：收紧不能把真运营商一起归没。
+	for _, c := range ispAuditPositiveCases {
+		got := CanonicalISP(c.raw)
+		if got == "" {
+			got = CanonicalISP(NormISP(c.raw))
+		}
+		if got != c.want {
+			fmt.Printf("!! 归一器回归失败：%q 应得 %q，实际 %q（短 needle 收得过紧）\n", c.raw, c.want, got)
+			os.Exit(1)
+		}
+	}
+
+	locDB, err := maxminddb.Open(locPath)
+	if err != nil {
+		panic(err)
+	}
+	defer locDB.Close()
+	asnDB, err := maxminddb.Open(asnPath)
+	if err != nil {
+		panic(err)
+	}
+	defer asnDB.Close()
+	regIndex, err := loadFloorISP(floorPath)
+	if err != nil {
+		fmt.Printf("!! 注册真值 %q 不可用（%v）：无法做双源裁决，构建失败\n", floorPath, err)
+		os.Exit(1)
+	}
+
+	var total, withISP, standardISP, nonASCII int64
+	var regSupport, bothSupport, regOnly, routeOnly int64
+	var routeDiff, regLag, unknown int64
+	comparable := map[string]int64{}
+	conflicts := map[string]int64{}
+	routeDiffs := map[string]int64{}
+	pairs := map[conflictKey]int64{}
+	samples := map[conflictKey]string{}
+
+	for res := range locDB.Networks() {
+		total++
+		var r ispAuditRec
+		if res.Decode(&r) != nil || r.ISP == "" {
+			continue
+		}
+		withISP++
+		for _, c := range r.ISP {
+			if c > 127 {
+				nonASCII++
+				break
+			}
+		}
+		// 标准名幂等；小厂纯英 org 原样入库时 CanonicalISP 返回空，不参与。
+		if CanonicalISP(r.ISP) != r.ISP {
+			continue
+		}
+		standardISP++
+		ip := res.Prefix().Addr()
+		var a asnAuditRec
+		asnOrg := ""
+		if ar := asnDB.Lookup(ip); ar.Found() && ar.Decode(&a) == nil {
+			asnOrg = CanonicalISP(a.Org)
+		}
+		reg := CanonicalISP(regIndex.lookup(ip))
+		if reg == "" && asnOrg == "" {
+			unknown++
+			continue
+		}
+		comparable[r.ISP]++
+		switch classifyISP(r.ISP, reg, asnOrg) {
+		case ispRegSupport:
+			regSupport++
+			// 分层：注册真值就是 merge 的 whois 票源（floor.jsonl），
+			// 只有注册一方支持时可能是「同一份数据自己验自己」，单列出来。
+			switch {
+			case reg == r.ISP && asnOrg == r.ISP:
+				bothSupport++ // 注册 + ASN 路由双源支持
+			case reg == r.ISP:
+				regOnly++ // 仅注册支持，含 WHOIS 自证
+			default:
+				routeOnly++ // 仅 ASN 路由支持（floor 未给答案）
+			}
+		case ispRouteDiff:
+			routeDiff++
+			routeDiffs[r.ISP]++
+		case ispRegLag:
+			regLag++
+		case ispDoubleConflict:
+			conflicts[r.ISP]++
+			k := conflictKey{r.ISP, oppositeOf(r.ISP, reg, asnOrg)}
+			pairs[k]++
+			if _, ok := samples[k]; !ok {
+				samples[k] = res.Prefix().String()
+			}
+		}
+	}
+
+	fmt.Println("== ISP 交叉校验（注册原文 / ASN 路由 / 归一器负例）==")
+	fmt.Printf("location 段 %d | 有 isp %d | 已知标准名 isp %d\n", total, withISP, standardISP)
+	fmt.Printf("isp 契约违规（非纯英）: %d\n", nonASCII)
+	fmt.Printf("注册真值 %s：%d 个带 ISP 的 APNIC 注册区间\n", floorPath, len(regIndex.xs))
+	decided := regSupport + routeDiff + regLag + mapSum(conflicts)
+	wideRate, indepRate := 0.0, 0.0
+	if decided > 0 {
+		wideRate = 100 * float64(regSupport) / float64(decided)
+		indepRate = 100 * float64(bothSupport+routeOnly) / float64(decided)
+	}
+	fmt.Printf("裁决：一致 %d (%.1f%%) | 路由承载差异 %d | 注册滞后 %d | 双源反证冲突 %d | 无参考 %d\n",
+		regSupport, wideRate, routeDiff, regLag, mapSum(conflicts), unknown)
+	fmt.Printf("一致细分：注册+路由双支持 %d | 仅注册支持 %d（含 WHOIS 自证） | 仅路由支持 %d\n",
+		bothSupport, regOnly, routeOnly)
+	fmt.Printf("独立交叉支持率 %.1f%%（ASN 路由库支持，不依赖 floor；宽口径 %.1f%% 含自证，不能当正确率）\n",
+		indepRate, wideRate)
+	fmt.Println("  （路由承载差异＝注册与库一致、只有 ASN 记的是承载方；华为云 HWCSNET 段属此类，不是误判）")
+	names := make([]string, 0, len(comparable))
+	for n := range comparable {
+		names = append(names, n)
+	}
+	sort.Slice(names, func(i, j int) bool {
+		if conflicts[names[i]] != conflicts[names[j]] {
+			return conflicts[names[i]] > conflicts[names[j]]
+		}
+		return routeDiffs[names[i]] > routeDiffs[names[j]]
+	})
+	fmt.Println("各标准名 isp（双源冲突/可比 | 路由差异）：")
+	for _, n := range names {
+		ratio := 0.0
+		if comparable[n] > 0 {
+			ratio = float64(conflicts[n]) / float64(comparable[n])
+		}
+		fmt.Printf("  %-18s %6d/%6d %5.1f%%  |  %6d\n", n, conflicts[n], comparable[n], ratio*100, routeDiffs[n])
+	}
+	keys := make([]conflictKey, 0, len(pairs))
+	for k := range pairs {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return pairs[keys[i]] > pairs[keys[j]] })
+	fmt.Println("Top 双源反证组合（库内 isp ← 注册/ASN 反对方）：")
+	if len(keys) == 0 {
+		fmt.Println("  （无）")
+	}
+	for i, k := range keys {
+		if i >= 12 {
+			break
+		}
+		fmt.Printf("  %6d 段  %-18s ← %-18s  样例 %s\n", pairs[k], k.isp, k.org, samples[k])
+	}
+	if nonASCII > 0 {
+		fmt.Println("!! isp 字段含非 ASCII，违反纯英契约")
+		os.Exit(1)
+	}
+	if maxRatio <= 0 {
+		fmt.Println("（默认只报告：只有双源反证冲突才可能是数据错误；要卡阈值用 -isp-max-conflict）")
+		return
+	}
+	for _, n := range names {
+		if ispAuditAllowHighConflict[n] || comparable[n] == 0 || conflicts[n] < 50 {
+			continue
+		}
+		if float64(conflicts[n])/float64(comparable[n]) > maxRatio {
+			fmt.Printf("!! isp=%q 双源反证冲突率 %.1f%% 超过上限 %.1f%%（%d/%d 段），疑似归一误判，构建失败\n",
+				n, 100*float64(conflicts[n])/float64(comparable[n]), maxRatio*100, conflicts[n], comparable[n])
+			os.Exit(1)
+		}
+	}
+	fmt.Printf("双源冲突率阈值 %.0f%%：通过\n", maxRatio*100)
+}
+
+func mapSum(m map[string]int64) int64 {
+	var n int64
+	for _, v := range m {
+		n += v
+	}
+	return n
 }

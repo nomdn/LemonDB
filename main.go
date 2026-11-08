@@ -392,20 +392,12 @@ func main() {
 		if province == "" && isp == "" {
 			return
 		}
-		nettype := "broadband"
-		switch isp {
-		case "教育网":
-			nettype = "edu"
-		case "阿里云", "腾讯云", "华为云", "百度云":
-			nettype = "idc"
-		}
 		rec := mmdbtype.Map{
 			"country": mmdbtype.Map{
 				"iso_code": mmdbtype.String("CN"),
 				"names":    mmdbtype.Map{"zh-CN": mmdbtype.String("中国"), "en": mmdbtype.String("China")},
 			},
-			"isp":  mmdbtype.String(isp),
-			"type": mmdbtype.String(nettype),
+			"isp": mmdbtype.String(isp),
 		}
 		var subISO, subEN string
 		if province != "" {
@@ -427,8 +419,8 @@ func main() {
 				if floorW != nil {
 					start := ipnet.IP.String()
 					end := lastAddr(ipnet).String()
-					fmt.Fprintf(floorW, "{\"start\":%q,\"end\":%q,\"province\":%q,\"iso\":%q,\"en\":%q,\"isp\":%q,\"type\":%q}\n",
-						start, end, province, subISO, subEN, isp, nettype)
+					fmt.Fprintf(floorW, "{\"start\":%q,\"end\":%q,\"province\":%q,\"iso\":%q,\"en\":%q,\"isp\":%q}\n",
+						start, end, province, subISO, subEN, isp)
 				}
 			}
 		}

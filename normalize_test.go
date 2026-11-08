@@ -34,3 +34,35 @@ func TestNorm(t *testing.T) {
 		t.Errorf("ip2region: %q %q %q", p, c, i)
 	}
 }
+
+// 旧 NormISP 是「压扁后裸 Contains」，扫描阶段就会把公司名 / 人名 / 地名
+// 误归一成运营商，并固化进段表（merge 再怎么归一都救不回来）。这些负例
+// 来自 LEMON-ASN.mmdb 的真实 org 名和 TEO 第 3/4 段文本。
+func TestNormISPRejectsLookalikes(t *testing.T) {
+	for _, s := range []string{
+		"Jinhua Weian InfoTech Co., Ltd", // 含 HUAWEI
+		"JHWA Jinhua Weian InfoTech Co., Ltd",
+		"Md Obaid Ullah Khan", // 含 BAIDU
+		"Princess of Naradhiwas University", // 含 WASU
+		"PT Abhinawa Sumberdaya Asia",
+		"Yunicom Ltd",   // 含 UNICOM
+		"Korea Telecom", // 裸 Telecom
+		"British Telecommunications Limited",
+		"ACM NETWORKS",
+	} {
+		if got := NormISP(s); got != "" {
+			t.Errorf("NormISP(%q) = %q，应该留空", s, got)
+		}
+	}
+	// 收紧后正向写法仍要认出，别为了防误判把召回打没了。
+	for _, c := range []struct{ in, want string }{
+		{"中国移动", "移动"}, {"China Mobile communications corporation", "移动"},
+		{"CMCC", "移动"}, {"中国电信", "电信"}, {"China Telecom", "电信"},
+		{"CHINANET", "电信"}, {"CERNET", "教育网"}, {"Dr.Peng", "鹏博士"},
+		{"华为云", "华为云"}, {"HUAWEI CLOUDS", "华为云"}, {"中国铁通", "移动"},
+	} {
+		if got := NormISP(c.in); got != c.want {
+			t.Errorf("NormISP(%q) = %q，期望 %q", c.in, got, c.want)
+		}
+	}
+}
